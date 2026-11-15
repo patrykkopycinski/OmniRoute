@@ -252,6 +252,8 @@ function messageDeltaEndsLifecycle(parsed: Record<string, unknown>): boolean {
 interface OpenAiLifecycleFlags {
   hasChoicePayload: boolean;
   hasTerminalMarker: boolean;
+  /** Last non-null `finish_reason` seen; a refusal (`content_filter`) is never a trusted empty turn. */
+  finishReason: string | null;
 }
 
 /** Update `flags` in place from one parsed OpenAI-shape SSE `data:` payload. */
@@ -261,7 +263,12 @@ function applyOpenAiLifecycleEvent(
 ): void {
   if (!isOpenAIChoicesPayload(parsed)) return;
   flags.hasChoicePayload = true;
-  if (hasOpenAIFinishReason(parsed)) flags.hasTerminalMarker = true;
+  if (!hasOpenAIFinishReason(parsed)) return;
+  flags.hasTerminalMarker = true;
+  for (const choice of parsed.choices as unknown[]) {
+    const reason = (choice as { finish_reason?: unknown } | null)?.finish_reason;
+    if (typeof reason === "string") flags.finishReason = reason;
+  }
 }
 
 /**
@@ -545,7 +552,11 @@ export async function validateResponseQuality(
       stopReason: null,
     };
     // #7285: OpenAI-shape lifecycle tracking, parallel to `sse` above.
-    const openAi: OpenAiLifecycleFlags = { hasChoicePayload: false, hasTerminalMarker: false };
+    const openAi: OpenAiLifecycleFlags = {
+      hasChoicePayload: false,
+      hasTerminalMarker: false,
+      finishReason: null,
+    };
     // User log 1784230812441-bf3789: the previous `!sawAnyBytes` gate below let
     // ANY byte — even unparseable garbage with no SSE framing at all — pass
     // combo failover through. These two flags are tracked in parallel to
@@ -852,7 +863,13 @@ export async function validateResponseQuality(
           // `outcome === "content"` branch above and never reaches here —
           // this branch only fires on genuinely empty completions.
           if (openAi.hasChoicePayload && openAi.hasTerminalMarker) {
-            if (permitsEmptyTurn())
+            // Only an ordinary stop can be a legitimate empty turn: a
+            // content_filter/refusal terminal must fail over even for a
+            // trusted origin, otherwise the refusal is replayed to the client.
+            if (
+              permitsEmptyTurn() &&
+              (openAi.finishReason === null || openAi.finishReason === "stop")
+            )
               return { valid: true, clonedResponse: buildReplayResponse(reader) };
             log.warn?.(
               "COMBO",
