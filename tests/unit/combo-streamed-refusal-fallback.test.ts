@@ -188,16 +188,43 @@ test("peek: refusal / content_filter is never a trusted empty turn, even for a t
   }
 });
 
-test("combo streamed: every leg refuses -> refusal surfaced to the client as today", async () => {
+test("peek: [content_filter, stop] in one chunk is never a trusted empty turn (sticky non-stop finish_reason)", async () => {
+  const mixed = () =>
+    sse([
+      oaChunk({ role: "assistant", content: "" }, null),
+      `data: ${JSON.stringify({
+        id: "c1",
+        object: "chat.completion.chunk",
+        choices: [
+          { index: 0, delta: {}, finish_reason: "content_filter" },
+          { index: 1, delta: {}, finish_reason: "stop" },
+        ],
+      })}\n\n`,
+      "data: [DONE]\n\n",
+    ]);
+  const r = await validateResponseQuality(mixed(), true, createLog(), null, null, () => true);
+  assert.equal(r.valid, false, "a later stop must not erase an earlier content_filter");
+});
+
+test("combo streamed: every leg refuses -> last leg's 502 quality-validation error surfaced, no refusal bytes", async () => {
   const { calls, result, bytes } = await runCombo({
     "claude/claude-opus-5": openAiContentFilterStream,
     "claude/claude-sonnet-5": openAiContentFilterStream,
   });
   assert.deepEqual(calls, ["claude/claude-opus-5", "claude/claude-sonnet-5"]);
-  assert.ok(
-    bytes.includes("content_filter") || result.status >= 400,
-    `all-refuse must surface the refusal/error, got status=${result.status} bytes=${bytes}`
+  assert.equal(result.status, 502);
+  const body = JSON.parse(bytes) as {
+    error: { code: string; message: string };
+    diagnostics: { attempted: number; terminalReason: string };
+  };
+  assert.equal(body.error.code, "bad_gateway");
+  assert.match(
+    body.error.message,
+    /claude\/claude-sonnet-5: quality validation — streaming openai terminated with empty completion/
   );
+  assert.equal(body.diagnostics.attempted, 2);
+  assert.match(body.diagnostics.terminalReason, /streaming openai terminated with empty completion/);
+  assert.ok(!bytes.includes('"finish_reason"'), `no leg stream bytes leaked: ${bytes}`);
 });
 
 test("combo streamed: content already forwarded keeps current behaviour (no mid-stream switch)", async () => {
@@ -227,7 +254,7 @@ test("combo non-streamed: refusal JSON (content_filter, empty) falls back to nex
   assert.ok(bytes.includes("second leg content"), bytes);
 });
 
-test("combo streamed: trusted-origin content_filter terminal still falls back", async () => {
+test("combo streamed: trusted-origin content_filter terminal falls back (pins existing behaviour)", async () => {
   const { calls, bytes } = await runCombo({
     "claude/claude-opus-5": () =>
       markEmptyTurnExecution(

@@ -252,7 +252,7 @@ function messageDeltaEndsLifecycle(parsed: Record<string, unknown>): boolean {
 interface OpenAiLifecycleFlags {
   hasChoicePayload: boolean;
   hasTerminalMarker: boolean;
-  /** Last non-null `finish_reason` seen; a refusal (`content_filter`) is never a trusted empty turn. */
+  /** Sticky: first non-"stop" `finish_reason` seen, else "stop"; a refusal (`content_filter`) is never a trusted empty turn. */
   finishReason: string | null;
 }
 
@@ -267,7 +267,9 @@ function applyOpenAiLifecycleEvent(
   flags.hasTerminalMarker = true;
   for (const choice of parsed.choices as unknown[]) {
     const reason = (choice as { finish_reason?: unknown } | null)?.finish_reason;
-    if (typeof reason === "string") flags.finishReason = reason;
+    if (typeof reason !== "string") continue;
+    // Sticky: a later "stop" must not erase an earlier non-stop (e.g. content_filter) reason.
+    if (flags.finishReason === null || flags.finishReason === "stop") flags.finishReason = reason;
   }
 }
 
@@ -863,9 +865,10 @@ export async function validateResponseQuality(
           // `outcome === "content"` branch above and never reaches here —
           // this branch only fires on genuinely empty completions.
           if (openAi.hasChoicePayload && openAi.hasTerminalMarker) {
-            // Only an ordinary stop can be a legitimate empty turn: a
-            // content_filter/refusal terminal must fail over even for a
-            // trusted origin, otherwise the refusal is replayed to the client.
+            // Defence in depth: trust normally already requires normalStop
+            // (emptyTurnPolicy.hasTrustedEmptyTurn), so this only matters if a
+            // caller ever hands in trust without it. Then only an ordinary stop
+            // may be a legitimate empty turn; content_filter/refusal fails over.
             if (
               permitsEmptyTurn() &&
               (openAi.finishReason === null || openAi.finishReason === "stop")
