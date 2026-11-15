@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { handleComboChat, validateResponseQuality } from "../../open-sse/services/combo.ts";
-import { markEmptyTurnExecution } from "../../open-sse/utils/emptyTurnPolicy.ts";
+import { hasTrustedEmptyTurn, markEmptyTurnExecution } from "../../open-sse/utils/emptyTurnPolicy.ts";
 import { resetAllCircuitBreakers } from "../../src/shared/utils/circuitBreaker.ts";
 
 test.beforeEach(() => {
@@ -204,6 +204,25 @@ test("peek: [content_filter, stop] in one chunk is never a trusted empty turn (s
     ]);
   const r = await validateResponseQuality(mixed(), true, createLog(), null, null, () => true);
   assert.equal(r.valid, false, "a later stop must not erase an earlier content_filter");
+});
+
+test("peek: [content_filter] then a separate [stop] chunk fails over for a trusted origin (normalStop is not sticky)", async () => {
+  const chunk = (choices: unknown[]) =>
+    `data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", choices })}\n\n`;
+  const marked = markEmptyTurnExecution(
+    sse([
+      oaChunk({ role: "assistant", content: "" }, null),
+      chunk([{ index: 0, delta: {}, finish_reason: "content_filter" }]),
+      chunk([{ index: 1, delta: {}, finish_reason: "stop" }]),
+      "data: [DONE]\n\n",
+    ]),
+    "https://api.openai.com/v1/chat/completions",
+    { connectionId: "c", apiKey: "k" }
+  );
+  const r = await validateResponseQuality(marked, true, createLog(), null, null, () =>
+    hasTrustedEmptyTurn(marked)
+  );
+  assert.equal(r.valid, false, "a later stop-only chunk must not launder an earlier content_filter");
 });
 
 test("combo streamed: every leg refuses -> last leg's 502 quality-validation error surfaced, no refusal bytes", async () => {

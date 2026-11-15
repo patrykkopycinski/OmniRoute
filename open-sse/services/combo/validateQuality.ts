@@ -865,10 +865,12 @@ export async function validateResponseQuality(
           // `outcome === "content"` branch above and never reaches here —
           // this branch only fires on genuinely empty completions.
           if (openAi.hasChoicePayload && openAi.hasTerminalMarker) {
-            // Defence in depth: trust normally already requires normalStop
-            // (emptyTurnPolicy.hasTrustedEmptyTurn), so this only matters if a
-            // caller ever hands in trust without it. Then only an ordinary stop
-            // may be a legitimate empty turn; content_filter/refusal fails over.
+            // Not redundant with emptyTurnPolicy.hasTrustedEmptyTurn: its
+            // normalStop is set by any chunk whose choices are all "stop" and
+            // never cleared, so a split stream (chunk 1: content_filter, a
+            // later chunk: stop) is still "trusted". This guard, fed by the
+            // sticky finishReason, is what fails that stream over. Only an
+            // ordinary stop may be a legitimate empty turn.
             if (
               permitsEmptyTurn() &&
               (openAi.finishReason === null || openAi.finishReason === "stop")
