@@ -67,7 +67,13 @@ export function enforceFinalOutputTokenBudget({
   log?: LoggerLike;
 }):
   | { ok: false; message: string }
-  | { ok: true; body: Record<string, unknown>; availableOutputTokens: number } {
+  | {
+      ok: true;
+      body: Record<string, unknown>;
+      availableOutputTokens: number;
+      cappedBelowRequest: boolean;
+      requestedOutputTokens: number | null;
+    } {
   const outputBudget = enforceOutputTokenBudget(
     body as Record<string, unknown>,
     finalEstimatedInputTokens,
@@ -104,5 +110,7 @@ export function enforceFinalOutputTokenBudget({
     ok: true,
     body: outputBudget.body,
     availableOutputTokens: outputBudget.availableOutputTokens,
+    cappedBelowRequest: outputBudget.cappedBelowRequest,
+    requestedOutputTokens: outputBudget.requestedOutputTokens,
   };
 }

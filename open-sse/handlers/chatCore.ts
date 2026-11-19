@@ -54,6 +54,7 @@ import { withResilienceActionsContext } from "./chatCore/resilienceAttemptContex
 import { notePreviousResponseResumed } from "./chatCore/resumedResilienceNotes.ts";
 import { runStreamingResponse } from "./chatCore/streamingResponse.ts";
 import { runStreamingTail } from "./chatCore/streamingTail.ts";
+import { MIN_MEANINGFUL_OUTPUT_TOKENS } from "./chatCore/outputTokenBudget.ts";
 import { sanitizeChatRequestBody } from "./chatCore/sanitization.ts";
 import { isReasoningContinuationIncompatible } from "./chatCore/reasoningInputGate.ts";
 
@@ -2343,6 +2344,41 @@ async function handleChatCoreInner({
     targetFormat,
     log,
   });
+  // Starved combo leg: the client's output request was clamped below itself AND
+  // what remains is too small to be a usable completion. Dispatching guarantees
+  // an upstream finish_reason:"length" truncation. Fail the target so the combo
+  // loop fails over to the next tier (400s are target-local there). Reuses the
+  // context_length_exceeded code — the combo failover/isInputBound plumbing keys
+  // off it — with a message naming the starvation. Pinned (non-combo) requests
+  // keep the historical silent clamp: there is no next tier to fall over to.
+  if (
+    isCombo &&
+    outputBudget.ok === true &&
+    outputBudget.cappedBelowRequest &&
+    outputBudget.availableOutputTokens < MIN_MEANINGFUL_OUTPUT_TOKENS
+  ) {
+    const message =
+      `Output budget starved for ${provider}/${effectiveModel}: requested ` +
+      `${outputBudget.requestedOutputTokens} output tokens, only ` +
+      `${outputBudget.availableOutputTokens} remain after input in its ` +
+      `${finalContextLimit} token context window.`;
+    log?.warn?.("CONTEXT", message);
+    trackPendingRequest(
+      model,
+      provider,
+      pendingConnId,
+      false,
+      undefined,
+      pendingRequestOwner ?? pendingRequestId
+    );
+    return createErrorResult(
+      HTTP_STATUS.BAD_REQUEST,
+      message,
+      null,
+      "context_length_exceeded",
+      "invalid_request_error"
+    );
+  }
   if (outputBudget.ok === false) {
     trackPendingRequest(model, provider, pendingConnId, false, undefined, pendingRequestOwner ?? pendingRequestId);
     return createErrorResult(
