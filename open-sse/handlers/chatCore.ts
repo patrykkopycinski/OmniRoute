@@ -2344,13 +2344,10 @@ async function handleChatCoreInner({
     targetFormat,
     log,
   });
-  // Starved combo leg: the client's output request was clamped below itself AND
-  // what remains is too small to be a usable completion. Dispatching guarantees
-  // an upstream finish_reason:"length" truncation. Fail the target so the combo
-  // loop fails over to the next tier (400s are target-local there). Reuses the
-  // context_length_exceeded code — the combo failover/isInputBound plumbing keys
-  // off it — with a message naming the starvation. Pinned (non-combo) requests
-  // keep the historical silent clamp: there is no next tier to fall over to.
+  // A combo leg whose clamped output budget is too small to be a usable completion would
+  // only truncate upstream (finish_reason:"length"), so fail it and let the combo fall over.
+  // context_length_exceeded is request-scoped (no cooldown/breaker) and "context window" in the
+  // message keeps the 400 failover-eligible. Pinned requests keep the clamp: no next tier.
   if (
     isCombo &&
     outputBudget.ok === true &&

@@ -96,10 +96,25 @@ test("marks cappedBelowRequest only when a positive field was reduced below the 
   assert.equal(removalOnly.requestedOutputTokens, null);
 });
 
-test("exposes MIN_MEANINGFUL_OUTPUT_TOKENS as the starved-leg threshold", () => {
-  assert.equal(MIN_MEANINGFUL_OUTPUT_TOKENS, 4_096);
-  const starved = enforceOutputTokenBudget({ max_completion_tokens: 64_000 }, 117_338, 120_000);
-  assert.equal(starved.ok, true);
-  if (!starved.ok) return;
-  assert.ok(starved.availableOutputTokens < MIN_MEANINGFUL_OUTPUT_TOKENS);
+test("cappedBelowRequest is binding at the MIN_MEANINGFUL_OUTPUT_TOKENS boundary", () => {
+  const atThreshold = enforceOutputTokenBudget(
+    { max_completion_tokens: 64_000 },
+    120_000 - MIN_MEANINGFUL_OUTPUT_TOKENS,
+    120_000
+  );
+  assert.equal(atThreshold.ok, true);
+  if (!atThreshold.ok) return;
+  assert.equal(atThreshold.availableOutputTokens, MIN_MEANINGFUL_OUTPUT_TOKENS);
+  assert.equal(atThreshold.cappedBelowRequest, true);
+  assert.equal(atThreshold.body.max_completion_tokens, MIN_MEANINGFUL_OUTPUT_TOKENS);
+
+  const exactFit = enforceOutputTokenBudget(
+    { max_completion_tokens: MIN_MEANINGFUL_OUTPUT_TOKENS },
+    120_000 - MIN_MEANINGFUL_OUTPUT_TOKENS,
+    120_000
+  );
+  assert.equal(exactFit.ok, true);
+  if (!exactFit.ok) return;
+  assert.equal(exactFit.cappedBelowRequest, false);
+  assert.equal(exactFit.adjustedFields.length, 0);
 });
