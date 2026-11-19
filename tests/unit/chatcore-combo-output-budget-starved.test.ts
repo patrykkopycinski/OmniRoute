@@ -17,6 +17,8 @@ process.env.DATA_DIR = TEST_DATA_DIR;
 const core = await import("../../src/lib/db/core.ts");
 const combosDb = await import("../../src/lib/db/combos.ts");
 const { handleChatCore } = await import("../../open-sse/handlers/chatCore.ts");
+const { isContextOverflow400, isParamValidation400, isRequestScopedUpstreamFailure } =
+  await import("../../open-sse/services/combo/comboPredicates.ts");
 
 const PROVIDER = "starvedlegprov";
 const MODEL = "starvedleg-model";
@@ -56,13 +58,19 @@ test.after(() => {
   fs.rmSync(TEST_DATA_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
-// estimateTokens ~= chars/4 → ~117,338 estimated input tokens, leaving 2,662.
+// estimateTokens ~= chars/4 → ~117,338 estimated input tokens, leaving ~2,662.
 const STARVED_CONTENT = "x".repeat(117_338 * 4);
+// ~110,000 estimated input tokens → ~10,000 remain: the clamp binds but is not starved.
+const ROOMY_CONTENT = "x".repeat(110_000 * 4);
 
-function buildRequest(maxCompletionTokens: number, isCombo: boolean) {
+function buildRequest(
+  maxCompletionTokens: number,
+  isCombo: boolean,
+  content: string = STARVED_CONTENT
+) {
   const body = {
     model: MODEL,
-    messages: [{ role: "user", content: STARVED_CONTENT }],
+    messages: [{ role: "user", content }],
     stream: false,
     max_completion_tokens: maxCompletionTokens,
   };
@@ -98,6 +106,19 @@ test("starved combo leg (binding clamp below 4096 remaining) fails the target fo
   assert.match(message, /requested 64000 output tokens, only 2\d{3} remain after input/);
   assert.match(message, new RegExp(`120000 token context window`));
   assert.equal(result.errorCode, "context_length_exceeded");
+
+  // The combo loop must treat the real message as a request-scoped, failover-eligible
+  // context overflow, not a param-validation 400 and not a connection-health failure.
+  assert.equal(isContextOverflow400(message), true);
+  assert.equal(isParamValidation400(message), false);
+  assert.equal(isRequestScopedUpstreamFailure({ code: "context_length_exceeded" }), true);
+});
+
+test("binding clamp that still leaves >= 4096 output tokens dispatches on a combo leg", async () => {
+  const result = (await handleChatCore(buildRequest(64_000, true, ROOMY_CONTENT))) as {
+    success: boolean;
+  };
+  assert.equal(result.success, true, "~10k tokens remain: clamped but usable, must dispatch");
 });
 
 test("non-binding clamp (client asked for less than what remains) still dispatches silently", async () => {

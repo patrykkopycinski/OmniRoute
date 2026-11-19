@@ -72,8 +72,9 @@ function adjustOutputTokenFields(
   const cappedBelowRequest = adjustments.some(
     (adjustment) =>
       !adjustment.remove &&
+      adjustment.value !== undefined &&
       requestedOutputTokens !== null &&
-      adjustment.value! < requestedOutputTokens
+      adjustment.value < requestedOutputTokens
   );
   if (adjustments.length === 0) {
     return { body, adjustedFields: [], cappedBelowRequest: false, requestedOutputTokens };
