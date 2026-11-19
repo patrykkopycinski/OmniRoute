@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { enforceOutputTokenBudget } from "../../open-sse/handlers/chatCore/outputTokenBudget.ts";
+import {
+  enforceOutputTokenBudget,
+  MIN_MEANINGFUL_OUTPUT_TOKENS,
+} from "../../open-sse/handlers/chatCore/outputTokenBudget.ts";
 
 test("rejects a prompt that cannot leave one output token", () => {
   const result = enforceOutputTokenBudget({ max_tokens: 8192 }, 527_058, 128_000);
@@ -56,6 +59,8 @@ test("accepts a missing request body when output budget remains", () => {
     body: {},
     availableOutputTokens: 127_000,
     adjustedFields: [],
+    cappedBelowRequest: false,
+    requestedOutputTokens: null,
   });
 });
 
@@ -67,4 +72,34 @@ test("rejects when a Claude target's default output budget does not fit", () => 
     estimatedInputTokens: 70_000,
     contextLimit: 128_000,
   });
+});
+
+test("marks cappedBelowRequest only when a positive field was reduced below the request", () => {
+  const capped = enforceOutputTokenBudget({ max_completion_tokens: 64_000 }, 117_338, 120_000);
+  assert.equal(capped.ok, true);
+  if (!capped.ok) return;
+  assert.equal(capped.cappedBelowRequest, true);
+  assert.equal(capped.requestedOutputTokens, 64_000);
+  assert.equal(capped.body.max_completion_tokens, 2_662);
+
+  const notBinding = enforceOutputTokenBudget({ max_completion_tokens: 2_000 }, 117_338, 120_000);
+  assert.equal(notBinding.ok, true);
+  if (!notBinding.ok) return;
+  assert.equal(notBinding.cappedBelowRequest, false);
+  assert.equal(notBinding.requestedOutputTokens, 2_000);
+  assert.equal(notBinding.adjustedFields.length, 0);
+
+  const removalOnly = enforceOutputTokenBudget({ max_completion_tokens: -1 }, 117_338, 120_000);
+  assert.equal(removalOnly.ok, true);
+  if (!removalOnly.ok) return;
+  assert.equal(removalOnly.cappedBelowRequest, false);
+  assert.equal(removalOnly.requestedOutputTokens, null);
+});
+
+test("exposes MIN_MEANINGFUL_OUTPUT_TOKENS as the starved-leg threshold", () => {
+  assert.equal(MIN_MEANINGFUL_OUTPUT_TOKENS, 4_096);
+  const starved = enforceOutputTokenBudget({ max_completion_tokens: 64_000 }, 117_338, 120_000);
+  assert.equal(starved.ok, true);
+  if (!starved.ok) return;
+  assert.ok(starved.availableOutputTokens < MIN_MEANINGFUL_OUTPUT_TOKENS);
 });

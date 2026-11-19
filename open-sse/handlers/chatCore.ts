@@ -29,7 +29,10 @@ import { buildPostCallGuardrailContext } from "./chatCore/postCallGuardrailConte
 import { storeSemanticCacheResponse } from "./chatCore/semanticCacheStore.ts";
 import { buildNonStreamingResponseHeaders } from "./chatCore/nonStreamingResponseHeaders.ts";
 import { buildNonStreamingJsonResponse } from "./chatCore/nonStreamingJsonResponse.ts";
-import { enforceOutputTokenBudget } from "./chatCore/outputTokenBudget.ts";
+import {
+  enforceOutputTokenBudget,
+  MIN_MEANINGFUL_OUTPUT_TOKENS,
+} from "./chatCore/outputTokenBudget.ts";
 import { maybeConvertJsonBodyToSse } from "./chatCore/jsonBodyToSse.ts";
 import { assembleStreamingResponseHeaders } from "./chatCore/streamingResponseHeaders.ts";
 import { storeStreamingSemanticCacheResponse } from "./chatCore/streamingSemanticCacheStore.ts";
@@ -138,7 +141,10 @@ import { translateRequest, needsTranslation } from "../translator/index.ts";
 import { FORMATS } from "../translator/formats.ts";
 import { collectCustomToolNamesForSourceFormat } from "../translator/request/openai-responses/additionalTools.ts";
 import { sanitizeKiroTools } from "../utils/kiroSanitizer.ts";
-import { splitMisplacedToolResults, ensurePassthroughCacheBreakpoints } from "../translator/helpers/claudeHelper.ts";
+import {
+  splitMisplacedToolResults,
+  ensurePassthroughCacheBreakpoints,
+} from "../translator/helpers/claudeHelper.ts";
 import { ensureCacheControlOnLastUserMessage } from "../services/claudeCodeConstraints.ts";
 import {
   createSSETransformStreamWithLogger,
@@ -2165,6 +2171,34 @@ export async function handleChatCore({
           resolveInputTokenCapForGate({ provider, model: effectiveModel }, { isCombo })
         )
   );
+  // Starved combo leg: the client's output request was clamped below itself AND
+  // what remains is too small to be a usable completion. Dispatching guarantees
+  // an upstream finish_reason:"length" truncation. Fail the target so the combo
+  // loop fails over to the next tier (400s are target-local there). Reuses the
+  // context_length_exceeded code — the combo failover/isInputBound plumbing keys
+  // off it — with a message naming the starvation. Pinned (non-combo) requests
+  // keep the historical silent clamp: there is no next tier to fall over to.
+  if (
+    isCombo &&
+    outputBudget.ok === true &&
+    outputBudget.cappedBelowRequest &&
+    outputBudget.availableOutputTokens < MIN_MEANINGFUL_OUTPUT_TOKENS
+  ) {
+    const message =
+      `Output budget starved for ${provider}/${effectiveModel}: requested ` +
+      `${outputBudget.requestedOutputTokens} output tokens, only ` +
+      `${outputBudget.availableOutputTokens} remain after input in its ` +
+      `${finalContextLimit} token context window.`;
+    log?.warn?.("CONTEXT", message);
+    trackPendingRequest(model, provider, connectionId, false);
+    return createErrorResult(
+      HTTP_STATUS.BAD_REQUEST,
+      message,
+      null,
+      "context_length_exceeded",
+      "invalid_request_error"
+    );
+  }
   if (outputBudget.ok === false) {
     const exceededInputCap = outputBudget.maxInputTokens !== undefined;
     const message =

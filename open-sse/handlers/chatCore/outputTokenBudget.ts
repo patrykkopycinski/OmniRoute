@@ -10,6 +10,10 @@ export type OutputTokenBudgetResult =
       body: Record<string, unknown>;
       availableOutputTokens: number;
       adjustedFields: string[];
+      /** True when a positive client output field was actually capped below the requested value. */
+      cappedBelowRequest: boolean;
+      /** The largest positive output value the client requested (null when none). */
+      requestedOutputTokens: number | null;
     }
   | {
       ok: false;
@@ -19,6 +23,15 @@ export type OutputTokenBudgetResult =
     };
 
 type OutputTokenAdjustment = { field: string; value?: number; remove?: boolean };
+
+/**
+ * A combo leg whose context window leaves less than this many tokens for
+ * output is starved: the client's output request gets silently clamped down
+ * to it and the upstream truncates at the clamp (finish_reason:"length"),
+ * burning the attempt. Fail over to the next tier instead. Incident class:
+ * compaction leg on a 120000-target with ~117.3K input clamped 64000 → 2662.
+ */
+export const MIN_MEANINGFUL_OUTPUT_TOKENS = 4096;
 
 function getOutputTokenAdjustment(
   field: string,
@@ -42,11 +55,29 @@ function hasTranslatorOutputTokenLimit(body: Record<string, unknown>): boolean {
 function adjustOutputTokenFields(
   body: Record<string, unknown>,
   effectiveCap: number
-): Pick<Extract<OutputTokenBudgetResult, { ok: true }>, "body" | "adjustedFields"> {
+): Pick<
+  Extract<OutputTokenBudgetResult, { ok: true }>,
+  "body" | "adjustedFields" | "cappedBelowRequest" | "requestedOutputTokens"
+> {
   const adjustments = OUTPUT_TOKEN_FIELDS.map((field) =>
     getOutputTokenAdjustment(field, body[field], effectiveCap)
   ).filter((adjustment): adjustment is OutputTokenAdjustment => adjustment !== null);
-  if (adjustments.length === 0) return { body, adjustedFields: [] };
+  let requestedOutputTokens: number | null = null;
+  for (const field of OUTPUT_TOKEN_FIELDS) {
+    const value = body[field];
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+      requestedOutputTokens = Math.max(requestedOutputTokens ?? 0, Math.floor(value));
+    }
+  }
+  const cappedBelowRequest = adjustments.some(
+    (adjustment) =>
+      !adjustment.remove &&
+      requestedOutputTokens !== null &&
+      adjustment.value! < requestedOutputTokens
+  );
+  if (adjustments.length === 0) {
+    return { body, adjustedFields: [], cappedBelowRequest: false, requestedOutputTokens };
+  }
 
   const nextBody = { ...body };
   for (const adjustment of adjustments) {
@@ -54,7 +85,12 @@ function adjustOutputTokenFields(
     else nextBody[adjustment.field] = adjustment.value;
   }
 
-  return { body: nextBody, adjustedFields: adjustments.map(({ field }) => field) };
+  return {
+    body: nextBody,
+    adjustedFields: adjustments.map(({ field }) => field),
+    cappedBelowRequest,
+    requestedOutputTokens,
+  };
 }
 
 /**
@@ -142,6 +178,8 @@ export function enforceOutputTokenBudget(
       body: {},
       availableOutputTokens,
       adjustedFields: [],
+      cappedBelowRequest: false,
+      requestedOutputTokens: null,
     };
   }
 
