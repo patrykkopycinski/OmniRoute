@@ -977,6 +977,7 @@ export async function handleRoundRobinCombo({
                 status: qualityFailure.status,
                 error: quality.reason || "upstream response failed quality validation",
                 kind: qualityFailure.kind,
+                ...(quality.upstreamFailure?.code ? { code: quality.upstreamFailure.code } : {}),
               });
               if (
                 handlePreContentStreamRetry(quality, retry, { maxRetries, signal, log }, modelStr)

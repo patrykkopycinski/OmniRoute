@@ -225,25 +225,87 @@ test("peek: [content_filter] then a separate [stop] chunk fails over for a trust
   assert.equal(r.valid, false, "a later stop-only chunk must not launder an earlier content_filter");
 });
 
-test("combo streamed: every leg refuses -> last leg's 502 quality-validation error surfaced, no refusal bytes", async () => {
+test("combo streamed: every leg refuses -> distinct content_filter refusal surfaced, not an empty-completion 502", async () => {
   const { calls, result, bytes } = await runCombo({
     "claude/claude-opus-5": openAiContentFilterStream,
     "claude/claude-sonnet-5": openAiContentFilterStream,
   });
   assert.deepEqual(calls, ["claude/claude-opus-5", "claude/claude-sonnet-5"]);
-  assert.equal(result.status, 502);
+  assert.equal(result.status, 400);
   const body = JSON.parse(bytes) as {
-    error: { code: string; message: string };
+    error: { code: string; type: string; message: string };
     diagnostics: { attempted: number; terminalReason: string };
   };
-  assert.equal(body.error.code, "bad_gateway");
+  assert.equal(body.error.code, "content_filter");
   assert.match(
     body.error.message,
-    /claude\/claude-sonnet-5: quality validation — streaming openai terminated with empty completion/
+    /claude\/claude-sonnet-5: content refusal — upstream refusal \(finish_reason: content_filter\)/
   );
+  assert.doesNotMatch(body.error.message, /empty completion/);
   assert.equal(body.diagnostics.attempted, 2);
-  assert.match(body.diagnostics.terminalReason, /streaming openai terminated with empty completion/);
+  assert.match(body.diagnostics.terminalReason, /upstream refusal \(finish_reason: content_filter\)/);
   assert.ok(!bytes.includes('"finish_reason"'), `no leg stream bytes leaked: ${bytes}`);
+});
+
+test("combo streamed: refusal then a provider error -> mixed kinds normalize to 502 without a code", async () => {
+  const { calls, result, bytes } = await runCombo({
+    "claude/claude-opus-5": openAiContentFilterStream,
+    "glm/glm-5.3": () =>
+      new Response(JSON.stringify({ error: { message: "upstream down" } }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      }),
+  });
+  assert.deepEqual(calls.slice(0, 2), ["claude/claude-opus-5", "glm/glm-5.3"]);
+  assert.equal(result.status, 502);
+  const body = JSON.parse(bytes) as { error: { code: string; message: string } };
+  assert.notEqual(body.error.code, "content_filter");
+  assert.match(body.error.message, /content refusal — upstream refusal/);
+});
+
+for (const [label, make, finish] of [
+  ["claude-shape stop_reason=refusal", claudeRefusalStream, "refusal"],
+  ["openai-shape finish_reason=content_filter", openAiContentFilterStream, "content_filter"],
+] as const) {
+  test(`peek: ${label} is reported as a request-scoped refusal, not an empty completion`, async () => {
+    const r = await validateResponseQuality(make(), true, createLog());
+    assert.equal(r.valid, false);
+    assert.equal(r.reason, `upstream refusal (finish_reason: ${finish})`);
+    assert.deepEqual(
+      {
+        code: r.upstreamFailure?.code,
+        requestScoped: r.upstreamFailure?.requestScoped,
+        retryable: r.upstreamFailure?.retryable,
+      },
+      { code: "content_filter", requestScoped: true, retryable: false }
+    );
+  });
+}
+
+test("non-stream: content_filter with no content is reported as a refusal", async () => {
+  const r = await validateResponseQuality(refusalJson(), false, createLog());
+  assert.equal(r.valid, false);
+  assert.equal(r.reason, "upstream refusal (finish_reason: content_filter)");
+  assert.equal(r.upstreamFailure?.code, "content_filter");
+  assert.equal(r.upstreamFailure?.requestScoped, true);
+});
+
+test("peek: empty stop (not a refusal) keeps the empty-completion reason", async () => {
+  const r = await validateResponseQuality(openAiEmptyStopStream(), true, createLog());
+  assert.equal(r.valid, false);
+  assert.equal(r.reason, "streaming openai terminated with empty completion");
+  assert.equal(r.upstreamFailure, undefined);
+});
+
+test("combo non-streamed: every leg refuses -> content_filter refusal surfaced", async () => {
+  const { result, bytes } = await runCombo(
+    { "claude/claude-opus-5": refusalJson, "claude/claude-sonnet-5": refusalJson },
+    { stream: false }
+  );
+  assert.equal(result.status, 400);
+  const body = JSON.parse(bytes) as { error: { code: string; message: string } };
+  assert.equal(body.error.code, "content_filter");
+  assert.match(body.error.message, /content refusal — upstream refusal/);
 });
 
 test("combo streamed: content already forwarded keeps current behaviour (no mid-stream switch)", async () => {

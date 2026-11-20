@@ -461,6 +461,36 @@ function describeStreamingFailure(failure: StreamingUpstreamFailure | null): str
     : `streaming upstream error: ${identity}`;
 }
 
+/** Terminal reasons that mean the model refused this request, not that the provider broke. */
+const REFUSAL_FINISH_REASONS = new Set(["content_filter", "refusal"]);
+
+function isRefusalFinishReason(reason: unknown): boolean {
+  return typeof reason === "string" && REFUSAL_FINISH_REASONS.has(reason.toLowerCase());
+}
+
+/**
+ * A refusal with no output is a property of this request and this model: another
+ * connection of the same model refuses it identically, retrying cannot help, and it
+ * says nothing about provider health. requestScoped skips lockout/breaker and
+ * same-model replays; the combo still falls back to a different model. The code is
+ * deliberately not cyber_policy/content_policy_violation, so the opt-in #15917
+ * content-policy stop gate does not fire on it.
+ */
+function refusalFailure(finishReason: string): ResponseQualityResult {
+  return {
+    valid: false,
+    reason: `upstream refusal (finish_reason: ${finishReason})`,
+    upstreamFailure: {
+      status: 400,
+      type: "content_filter",
+      code: "content_filter",
+      message: "Upstream model refused the request",
+      requestScoped: true,
+      retryable: false,
+    },
+  };
+}
+
 type StreamingPeekOutcome = "content" | "error" | null;
 
 function parseJsonRecord(data: string): Record<string, unknown> | null {
@@ -801,6 +831,13 @@ export async function validateResponseQuality(
             ) {
               return { valid: true, clonedResponse: buildReplayResponse(reader) };
             }
+            if (isRefusalFinishReason(sse.stopReason)) {
+              log.warn?.(
+                "COMBO",
+                `Streaming Claude response refused before any content (stop_reason: ${sse.stopReason}) — marking as refusal for combo failover`
+              );
+              return refusalFailure(sse.stopReason as string);
+            }
             // Complete Claude lifecycle with zero content blocks, or with
             // content_block_start/stop pairs that never carried real text/
             // thinking/tool_use content (#1382 — tool-heavy claude→openai
@@ -876,6 +913,13 @@ export async function validateResponseQuality(
               (openAi.finishReason === null || openAi.finishReason === "stop")
             )
               return { valid: true, clonedResponse: buildReplayResponse(reader) };
+            if (isRefusalFinishReason(openAi.finishReason)) {
+              log.warn?.(
+                "COMBO",
+                `Streaming OpenAI-shape response refused before any content (finish_reason: ${openAi.finishReason}) — marking as refusal for combo failover`
+              );
+              return refusalFailure(openAi.finishReason as string);
+            }
             log.warn?.(
               "COMBO",
               "Streaming OpenAI-shape response reached finish_reason/[DONE] with no content, reasoning, or tool_calls — marking as invalid for combo failover"
@@ -1236,6 +1280,13 @@ export async function validateResponseQuality(
           headers: response.headers,
         }),
       };
+    }
+    if (isRefusalFinishReason(firstChoice?.finish_reason)) {
+      log.warn?.(
+        "COMBO",
+        `Non-streaming response refused with no content (finish_reason: ${firstChoice.finish_reason}) — marking as refusal for combo failover`
+      );
+      return refusalFailure(firstChoice.finish_reason);
     }
     return { valid: false, reason: "empty content and no tool_calls in response" };
   }

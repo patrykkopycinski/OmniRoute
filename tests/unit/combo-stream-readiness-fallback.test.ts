@@ -452,7 +452,7 @@ test("streaming quality peek still rejects complete Claude lifecycle without con
   );
 
   assert.equal(result.valid, false);
-  assert.equal(result.reason, "streaming empty content block");
+  assert.equal(result.reason, "upstream refusal (finish_reason: content_filter)");
 });
 
 test("combo falls back when first model returns HTTP 200 zombie SSE stream", async () => {

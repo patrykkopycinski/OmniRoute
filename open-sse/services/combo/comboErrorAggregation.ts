@@ -20,7 +20,15 @@
 import { isOpencodeFreeTierRefusalForProvider } from "../../executors/opencodeGeoBlock.ts";
 
 export type ComboOutcomeKind =
-  "quality" | "auth" | "rate_limit" | "model" | "provider" | "timeout" | "skipped" | "upstream";
+  | "quality"
+  | "refusal"
+  | "auth"
+  | "rate_limit"
+  | "model"
+  | "provider"
+  | "timeout"
+  | "skipped"
+  | "upstream";
 
 export interface ComboErrorEntry {
   model: string;
@@ -34,6 +42,7 @@ export interface ComboErrorEntry {
 
 const KIND_LABELS: Record<ComboOutcomeKind, string> = {
   quality: "quality validation",
+  refusal: "content refusal",
   auth: "auth",
   rate_limit: "rate limit",
   model: "model",

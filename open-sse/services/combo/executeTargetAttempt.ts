@@ -501,6 +501,7 @@ export async function executeTargetAttempt(
           status: qualityFailure.status,
           error: quality.reason || "upstream response failed quality validation",
           kind: qualityFailure.kind,
+          ...(quality.upstreamFailure?.code ? { code: quality.upstreamFailure.code } : {}),
         });
         state.fallbackCount++;
         state.requestScopedFailureSeen ||= qualityFailure.requestScoped;

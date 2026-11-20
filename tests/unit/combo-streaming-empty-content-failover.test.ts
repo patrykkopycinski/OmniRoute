@@ -138,7 +138,8 @@ test("#3685 empty Claude stream (content_filter, no content blocks) is marked in
     false,
     `expected invalid for empty content-filtered stream, got valid=true (reason: ${out.reason})`
   );
-  assert.match(out.reason ?? "", /empty/i, `reason should mention 'empty', got: "${out.reason}"`);
+  assert.equal(out.reason, "upstream refusal (finish_reason: content_filter)");
+  assert.equal(out.upstreamFailure?.code, "content_filter");
 });
 
 test("#3685 non-empty Claude stream (has content blocks) remains valid", async () => {
