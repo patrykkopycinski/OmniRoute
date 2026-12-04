@@ -5,6 +5,10 @@
  * @changes
  * - [2026-07-25] [Composer] - Preserve provider-wildcard steps during combo normalization
  */
+import {
+  comboTargetScheduleSchema,
+  type ComboTargetSchedule,
+} from "@omniroute/open-sse/services/combo/targetSchedule";
 import { MAX_TIMER_TIMEOUT_MS } from "@/shared/utils/runtimeTimeouts";
 
 type JsonRecord = Record<string, unknown>;
@@ -46,6 +50,7 @@ export interface ComboModelStep {
     extraBody?: Record<string, unknown>;
     mergeReasoningIntoContent?: boolean;
   };
+  schedule?: ComboTargetSchedule;
 }
 
 export interface ComboRefStep {
@@ -58,6 +63,7 @@ export interface ComboRefStep {
   /** feat/combo-step-params: applies to every model this ref expands to;
    *  OVERRIDES params set on the nested combo's own model steps. */
   params?: ComboModelStep["params"];
+  schedule?: ComboTargetSchedule;
 }
 
 export interface ComboProviderWildcardStep {
@@ -69,6 +75,7 @@ export interface ComboProviderWildcardStep {
   allowedConnectionIds?: string[] | null;
   weight: number;
   label?: string;
+  schedule?: ComboTargetSchedule;
 }
 
 export type ComboStep = ComboModelStep | ComboRefStep | ComboProviderWildcardStep;
@@ -84,6 +91,8 @@ interface NormalizeComboStepOptions {
   comboName?: string | null;
   index?: number;
   allCombos?: ComboCollectionLike;
+  /** Precomputed names from allCombos, so a caller normalizing many steps scans them only once. */
+  comboNames?: ReadonlySet<string>;
 }
 
 interface NormalizeComboRecordOptions {
@@ -193,7 +202,7 @@ function shouldTreatAsComboRef(
   options: NormalizeComboStepOptions
 ): boolean {
   if (providerId) return false;
-  const comboNames = collectComboNames(options.allCombos);
+  const comboNames = options.comboNames ?? collectComboNames(options.allCombos);
   return comboNames.has(target) || target === toTrimmedString(options.comboName);
 }
 
@@ -291,6 +300,12 @@ export function getComboStepTarget(
   return toFullModelString(rawModel, providerId);
 }
 
+function readScheduleMeta(value: unknown): { schedule?: ComboTargetSchedule } | null {
+  if (value === undefined) return {};
+  const parsed = comboTargetScheduleSchema.safeParse(value);
+  return parsed.success ? { schedule: parsed.data } : null;
+}
+
 export function normalizeComboStep(
   value: unknown,
   options: NormalizeComboStepOptions = {}
@@ -339,6 +354,8 @@ export function normalizeComboStep(
 
   if (!isRecord(value)) return null;
 
+  const schedule = readScheduleMeta(value.schedule);
+  if (!schedule) return null;
   const explicitId = toTrimmedString(value.id);
   const weight = toWeight(value.weight);
   const label = toTrimmedString(value.label);
@@ -367,6 +384,7 @@ export function normalizeComboStep(
       id: explicitId || buildStepId("combo-ref", comboName, index, comboRefName),
       kind: "combo-ref",
       comboName: comboRefName,
+      ...schedule,
       weight,
       ...(label ? { label } : {}),
       ...(fallbackOnlyOnQuotaExhaustion ? { fallbackOnlyOnQuotaExhaustion: true } : {}),
@@ -402,6 +420,7 @@ export function normalizeComboStep(
       kind: "provider-wildcard",
       providerId,
       modelPattern,
+      ...schedule,
       ...(connectionId !== undefined ? { connectionId } : {}),
       weight,
       ...(label ? { label } : {}),
@@ -441,6 +460,7 @@ export function normalizeComboStep(
       kind: "provider-wildcard",
       providerId: wildcardPattern.providerId,
       modelPattern: wildcardPattern.modelPattern,
+      ...schedule,
       ...(connectionId !== undefined ? { connectionId } : {}),
       weight,
       ...(label ? { label } : {}),
@@ -453,6 +473,7 @@ export function normalizeComboStep(
       id: explicitId || buildStepId("combo-ref", comboName, index, rawModel),
       kind: "combo-ref",
       comboName: rawModel,
+      ...schedule,
       weight,
       ...(label ? { label } : {}),
     };
@@ -476,6 +497,7 @@ export function normalizeComboStep(
       buildStepId("model", comboName, index, connectionId ? `${model}:${connectionId}` : model),
     kind: "model",
     model,
+    ...schedule,
     ...(providerId ? { providerId } : {}),
     ...(connectionId !== undefined ? { connectionId } : {}),
     weight,
