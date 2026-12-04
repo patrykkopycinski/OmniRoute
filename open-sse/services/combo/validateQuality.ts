@@ -821,13 +821,15 @@ export async function validateResponseQuality(
             // A first-party Claude empty turn with an ordinary stop is a valid
             // response. Require the final message_stop and NO opened blocks:
             // an empty start/stop block (#1382) or content_filter still fails over.
-            // A refusal is final on any provider: the client must see it.
+            // A refusal is not an empty turn: it falls through to refusalFailure,
+            // which is request-scoped, so the combo skips same-model replays and
+            // tries a different model. A direct (non-combo) request never reaches
+            // this gate and still passes the refusal through (#18009).
             if (
+              permitsEmptyTurn() &&
               sse.hasMessageStop &&
               !sse.hasContentBlock &&
-              (sse.stopReason === "refusal" ||
-                (permitsEmptyTurn() &&
-                  (sse.stopReason === "end_turn" || sse.stopReason === "stop_sequence")))
+              (sse.stopReason === "end_turn" || sse.stopReason === "stop_sequence")
             ) {
               return { valid: true, clonedResponse: buildReplayResponse(reader) };
             }

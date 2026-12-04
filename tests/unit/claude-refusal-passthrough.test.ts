@@ -141,13 +141,15 @@ test("client stream guard does not rewrite an empty refusal", async () => {
   assert.doesNotMatch(text, /empty content|event: error/i);
 });
 
-test("combo quality check accepts an empty refusal as a final answer", async () => {
+test("combo quality check fails an empty streamed refusal over as a request-scoped refusal", async () => {
   const response = new Response(source(refusalFrames), {
     status: 200,
     headers: { "content-type": "text/event-stream" },
   });
   const result = await validateResponseQuality(response, true, { warn: () => {} });
-  assert.equal(result.valid, true, "reason" in result ? String(result.reason) : undefined);
+  assert.equal(result.valid, false);
+  assert.equal(result.upstreamFailure?.code, "content_filter");
+  assert.equal(result.upstreamFailure?.requestScoped, true);
 });
 
 const nativeRefusal = {
