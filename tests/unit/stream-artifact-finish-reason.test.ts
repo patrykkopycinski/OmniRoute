@@ -97,7 +97,7 @@ test("passthrough artifact falls back to stop only when the upstream omitted fin
   assert.equal(artifact.choices?.[0]?.finish_reason, "stop");
 });
 
-test("passthrough artifact keeps tool_calls when tool-call deltas precede a length finish", async () => {
+test("passthrough artifact keeps the length finish even after tool-call deltas (truncation stays visible)", async () => {
   const { artifact } = await runStream(passthroughOptions, [
     chunk({
       delta: {
@@ -119,7 +119,7 @@ test("passthrough artifact keeps tool_calls when tool-call deltas precede a leng
     chunk({ delta: {}, finish_reason: "length" }),
   ]);
   assert.ok(artifact, "onComplete must have fired");
-  assert.equal(artifact.choices?.[0]?.finish_reason, "tool_calls");
+  assert.equal(artifact.choices?.[0]?.finish_reason, "length");
 });
 
 test("translate-mode artifact maps Claude stop_reason max_tokens to length", async () => {

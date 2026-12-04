@@ -28,6 +28,10 @@ const COMBO_NAME = "starvedleg-test-combo";
 
 const originalFetch = globalThis.fetch;
 const originalLimitEnv = process.env[LIMIT_ENV];
+// The fixture prompt is sized in char/4 tokens; pin the gate divisor so the
+// dense agent-JSON calibration does not push it over the context limit.
+const originalGateCpt = process.env.OMNIROUTE_GATE_CHARS_PER_TOKEN;
+process.env.OMNIROUTE_GATE_CHARS_PER_TOKEN = "4";
 
 test.before(async () => {
   core.resetDbInstance();
@@ -49,6 +53,11 @@ test.before(async () => {
 
 test.after(() => {
   globalThis.fetch = originalFetch;
+  if (originalGateCpt === undefined) {
+    delete process.env.OMNIROUTE_GATE_CHARS_PER_TOKEN;
+  } else {
+    process.env.OMNIROUTE_GATE_CHARS_PER_TOKEN = originalGateCpt;
+  }
   if (originalLimitEnv === undefined) {
     delete process.env[LIMIT_ENV];
   } else {
