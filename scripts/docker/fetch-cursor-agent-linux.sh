@@ -33,7 +33,9 @@ url="https://downloads.cursor.com/lab/${version}/linux/${arch}/agent-cli-package
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 echo "downloading cursor-agent ${version} linux/${arch}"
-curl -fsSL "$url" | tar xz -C "$tmp"
+curl -fsSL -o "$tmp/pkg.tgz" "$url"
+tar xzf "$tmp/pkg.tgz" -C "$tmp"
+[ -x "$tmp/dist-package/node" ] || { echo "unexpected package layout from $url" >&2; exit 1; }
 
 mkdir -p "$dest"
 cp -R "$tmp/dist-package/." "$dest/"
