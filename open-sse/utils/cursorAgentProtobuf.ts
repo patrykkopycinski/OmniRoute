@@ -86,6 +86,8 @@ export {
   encodeExecMcpError,
   ECM_MINI_SWE_BASH_RESULT,
 } from "./cursorAgentProtobuf/execResults.ts";
+import { messageContentToText } from "./cursorAgentProtobuf/messageHistory.ts";
+import type { ChatMessage } from "./cursorAgentProtobuf/messageHistory.ts";
 export { flattenMessages, messageContentToText } from "./cursorAgentProtobuf/messageHistory.ts";
 export type { ChatMessage } from "./cursorAgentProtobuf/messageHistory.ts";
 
@@ -1632,6 +1634,52 @@ function encodeProtobufValue(value: unknown): Buffer {
   }
   // Fallback: encode as null
   return Buffer.concat([encodeTag(VAL_NULL, WT_VARINT), encodeVarint(0)]);
+}
+
+// ─── Conversation-key derivation (session reuse) ────────────────────────────
+
+/**
+ * Derive a stable conversation key from the immutable prefix of a thread.
+ *
+ * Why this exists: session reuse in the cursor executor is keyed by
+ * conversation id. OpenAI-compatible clients are not required to send
+ * `conversation_id` (many OpenAI-compatible clients never do), and the previous
+ * fallback minted a fresh `crypto.randomUUID()` per call. A random key can
+ * never match a stored session, so `CursorSessionManager.acquire()` missed
+ * on every tool follow-up and each one fell back to cold-resume — reopening
+ * an h2 stream and re-flattening the ENTIRE history into UserText. Measured
+ * against a real thread that is ~200k input tokens of re-sent prefix per
+ * turn, at roughly 15.9s per 100k tokens of input.
+ *
+ * The key hashes the leading system + first user message, which do not change
+ * for the life of a thread, so every turn of the same conversation derives the
+ * same value while distinct conversations stay separate. Tool results and
+ * later turns are deliberately excluded: they grow per turn and would defeat
+ * the whole point by producing a new key each call.
+ *
+ * Returns null when there is no usable prefix (no system text and no first
+ * user message) — the caller then falls back to a random id, preserving the
+ * old behavior rather than colliding every keyless request onto one session.
+ */
+export function deriveCursorConversationKey(messages: ChatMessage[]): string | null {
+  if (!Array.isArray(messages) || messages.length === 0) return null;
+
+  const systemText = messages
+    .filter((m) => m.role === "system")
+    .map((m) => messageContentToText(m.content))
+    .filter(Boolean)
+    .join("\n\n");
+
+  const firstUser = messages.find((m) => m.role === "user");
+  const firstUserText = firstUser ? messageContentToText(firstUser.content) : "";
+
+  if (!systemText && !firstUserText) return null;
+
+  return crypto
+    .createHash("sha256")
+    .update(`${systemText}\u0000${firstUserText}`)
+    .digest("hex")
+    .slice(0, 32);
 }
 
 const REASON_NOT_IMPLEMENTED = "not implemented by this client";

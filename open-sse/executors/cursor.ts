@@ -24,6 +24,7 @@ import {
   OMNIROUTE_MCP_SERVER_IDENTIFIER,
   encodeKvGetBlobResult,
   encodeKvSetBlobResult,
+  deriveCursorConversationKey,
   encodeExecListMcpResourcesResult,
   flattenMessages,
   messageContentToText,
@@ -37,6 +38,7 @@ import {
   type McpToolDefinition,
   type OpenAITool,
 } from "../utils/cursorAgentProtobuf.ts";
+import { parseConvertedToolResults } from "../utils/cursorConvertedToolResults.ts";
 import { resolveCursorImages, extractImageUrls, CursorImageError } from "../utils/cursorImages.ts";
 import {
   estimateInputTokens,
@@ -1315,10 +1317,14 @@ export class CursorExecutor extends BaseExecutor {
     mergeUpstreamExtraHeaders(headers, upstreamExtraHeaders);
 
     const messages: ChatMessage[] = body.messages || [];
-    const conversationId: string =
+    // Prefer a client-supplied id; otherwise derive a stable key so tool
+    // follow-ups can reacquire the open h2 session instead of cold-resuming.
+    const clientConversationId =
       typeof body.conversation_id === "string" && body.conversation_id
         ? body.conversation_id
-        : crypto.randomUUID();
+        : null;
+    const conversationId: string =
+      clientConversationId || deriveCursorConversationKey(messages) || crypto.randomUUID();
     // conversationId above stays the per-request session-manager key; Cursor
     // gets a session-stable id so it keeps the prompt cache.
     const wireConversationId = resolveCursorWireConversationId(
@@ -1333,12 +1339,20 @@ export class CursorExecutor extends BaseExecutor {
     // is NOT last (a user turn follows it), so keying off the last message
     // alone skipped session lookup entirely: every follow-up fell back to a
     // cold resume, the held exec was never answered, and the model kept
-    // retrying the same built-in tool.
+    // retrying the same built-in tool. Also recognises the translator's
+    // converted `<tool_result>` user-message shape. ON by default; set
+    // OMNIROUTE_CURSOR_INLINE_RESUME=0 to force cold resume.
+    const inlineResumeEnabled = process.env.OMNIROUTE_CURSOR_INLINE_RESUME !== "0";
+    const convertedToolResults = inlineResumeEnabled
+      ? parseConvertedToolResults(lastMessage?.content)
+      : [];
     const isToolFollowUp =
-      lastMessage?.role === "tool" ||
-      messages.some(
-        (m) => m.role === "tool" && typeof m.tool_call_id === "string" && m.tool_call_id
-      );
+      inlineResumeEnabled &&
+      (lastMessage?.role === "tool" ||
+        convertedToolResults.length > 0 ||
+        messages.some(
+          (m) => m.role === "tool" && typeof m.tool_call_id === "string" && m.tool_call_id
+        ));
     if (isToolFollowUp) {
       debugLog(
         `[cursor-agent] history tail=${messages
@@ -1411,12 +1425,19 @@ export class CursorExecutor extends BaseExecutor {
     let blobStore: Map<string, Buffer>;
 
     if (isToolFollowUp) {
-      session = cursorSessionManager.acquire(conversationId);
-      // #9029: content-based session match when client lacks conversation_id.
-      if (!session && !body.conversation_id)
-        session = cursorSessionManager.findByToolCallIds(
-          messages.filter((m) => m.role === "tool" && m.tool_call_id).map((m) => m.tool_call_id!)
-        );
+      if (clientConversationId) {
+        session = cursorSessionManager.acquire(conversationId);
+      } else {
+        // A derived key is shared by every conversation with the same prompt
+        // prefix (cron and eval runs), so it cannot tell them apart: match the
+        // session by the tool call ids it is waiting on instead (#9029).
+        session = cursorSessionManager.findByToolCallIds([
+          ...messages
+            .filter((m) => m.role === "tool" && m.tool_call_id)
+            .map((m) => m.tool_call_id!),
+          ...extractEmbeddedCursorToolResults(messages).map((r) => r.toolCallId),
+        ]);
+      }
     }
 
     if (session) {
@@ -1533,7 +1554,13 @@ export class CursorExecutor extends BaseExecutor {
         };
       }
       h2 = opened;
-      session = cursorSessionManager.open(conversationId, opened.client, opened.req, blobStore);
+      // open() closes any session already stored under the key, so a derived
+      // key gets a unique suffix: otherwise a second conversation with the
+      // same prefix would kill the first one's paused tool call.
+      const sessionKey = clientConversationId
+        ? conversationId
+        : `${conversationId}:${crypto.randomUUID()}`;
+      session = cursorSessionManager.open(sessionKey, opened.client, opened.req, blobStore);
     }
 
     // Closure to share the post-drive lifecycle between stream/non-stream paths.
@@ -1581,6 +1608,17 @@ export class CursorExecutor extends BaseExecutor {
             ctx.priorReportedUsage = sessionToUse.reportedUsage ?? null;
             try {
               await this.driveH2(h2, ctx, mcpTools, blobStore, clientPlatform, todoHistory, signal);
+              // A turn completing with zero decoded signal would finalize into a
+              // clean 200 the quality gate passes; error it so the peek's
+              // dead-before-token gate marks the hop invalid and combo fails
+              // over (see ctxProducedSignal).
+              // When driveH2 recorded an endReason or mid-stream error,
+              // finalizeSseStream emits the classified SSE error instead.
+              if (!ctxProducedSignal(ctx) && !ctx.midStreamError && !ctx.endReason) {
+                finishLifecycle(ctx, true);
+                controller.error(new Error("cursor-agent completed turn with no usable content"));
+                return;
+              }
               this.finalizeSseStream(ctx, body);
               finishLifecycle(ctx, false);
               controller.close();

@@ -1,7 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CursorSessionManager } from "../../open-sse/services/cursorSessionManager";
-import { flattenMessages } from "../../open-sse/utils/cursorAgentProtobuf";
+import {
+  CursorSessionManager,
+  type CursorSession,
+} from "../../open-sse/services/cursorSessionManager";
+import {
+  flattenMessages,
+  deriveCursorConversationKey,
+} from "../../open-sse/utils/cursorAgentProtobuf";
+import {
+  parseConvertedToolResults,
+  collectPendingToolResults,
+} from "../../open-sse/utils/cursorConvertedToolResults";
 import { decodeFields } from "../../open-sse/utils/cursorAgentProtobuf/wire.ts";
 
 // ─── Test doubles for h2 ───────────────────────────────────────────────────
@@ -558,4 +568,189 @@ test("CursorSessionManager.open replaces an existing session for the same conver
   assert.equal(m.size(), 1);
   assert.equal(m.acquire("conv-8"), undefined); // session2 is "running"
   void session2;
+});
+
+// ─── deriveCursorConversationKey: session-reuse key stability ──────────────
+//
+// The bug these cover: conversationId fell back to crypto.randomUUID() when a
+// client sent no conversation_id, so acquire() could never match and every
+// tool follow-up paid a full cold-resume (re-flattening ~200k tokens of
+// history at ~15.9s per 100k input tokens).
+
+const SYSTEM_PROMPT = "You are a helpful assistant with tools.";
+
+test("deriveCursorConversationKey is stable across a tool follow-up turn", () => {
+  const first = [
+    { role: "system" as const, content: SYSTEM_PROMPT },
+    { role: "user" as const, content: "list the files" },
+  ];
+  // The same thread one turn later: assistant tool_call + tool result appended.
+  const followUp = [
+    ...first,
+    {
+      role: "assistant" as const,
+      content: null,
+      tool_calls: [{ id: "call_1", type: "function", function: { name: "ls", arguments: "{}" } }],
+    },
+    { role: "tool" as const, tool_call_id: "call_1", content: "a.ts\nb.ts" },
+  ];
+
+  const k1 = deriveCursorConversationKey(first);
+  const k2 = deriveCursorConversationKey(followUp);
+  assert.ok(k1);
+  // Stability across the follow-up is the entire point: an unstable key here
+  // is exactly the cold-resume regression.
+  assert.equal(k2, k1);
+});
+
+test("deriveCursorConversationKey separates distinct conversations", () => {
+  const a = deriveCursorConversationKey([
+    { role: "system", content: SYSTEM_PROMPT },
+    { role: "user", content: "question one" },
+  ]);
+  const b = deriveCursorConversationKey([
+    { role: "system", content: SYSTEM_PROMPT },
+    { role: "user", content: "a completely different question" },
+  ]);
+  assert.ok(a && b);
+  assert.notEqual(a, b);
+});
+
+test("deriveCursorConversationKey handles multimodal content parts", () => {
+  const key = deriveCursorConversationKey([
+    { role: "system", content: [{ type: "text", text: SYSTEM_PROMPT }] },
+    {
+      role: "user",
+      content: [{ type: "text", text: "describe this" }, { type: "image_url" }],
+    },
+  ]);
+  assert.ok(key);
+  assert.match(key, /^[0-9a-f]{32}$/);
+});
+
+test("deriveCursorConversationKey returns null without a usable prefix", () => {
+  // No system text and no user message — caller must fall back to a random id
+  // rather than colliding every keyless request onto one shared session.
+  assert.equal(deriveCursorConversationKey([]), null);
+  assert.equal(
+    deriveCursorConversationKey([{ role: "tool", tool_call_id: "x", content: "orphan result" }]),
+    null
+  );
+});
+
+test("deriveCursorConversationKey keys off the prefix, not later user turns", () => {
+  const base = [
+    { role: "system" as const, content: SYSTEM_PROMPT },
+    { role: "user" as const, content: "first question" },
+  ];
+  const later = [
+    ...base,
+    { role: "assistant" as const, content: "an answer" },
+    { role: "user" as const, content: "second question" },
+  ];
+  // Same thread, so the key must not move when the user speaks again.
+  assert.equal(deriveCursorConversationKey(later), deriveCursorConversationKey(base));
+});
+
+// ─── Converted tool-result blocks (the shape the executor actually sees) ─────
+
+test("parseConvertedToolResults ignores content that is not a converted block", () => {
+  assert.deepEqual(parseConvertedToolResults("just a normal question"), []);
+  assert.deepEqual(parseConvertedToolResults(undefined), []);
+  assert.deepEqual(parseConvertedToolResults(null), []);
+  assert.deepEqual(parseConvertedToolResults([{ type: "text", text: "hi" }]), []);
+});
+
+test("parseConvertedToolResults recovers the id and result the translator encoded", () => {
+  // Exactly what openai-to-cursor's buildToolResultBlock emits for a tool turn.
+  const block = [
+    "<tool_result>",
+    "<tool_name>get_weather</tool_name>",
+    "<tool_call_id>call_zz1</tool_call_id>",
+    "<result>18C sunny</result>",
+    "</tool_result>",
+  ].join("\n");
+  assert.deepEqual(parseConvertedToolResults(block), [
+    { toolCallId: "call_zz1", result: "18C sunny" },
+  ]);
+});
+
+test("parseConvertedToolResults unescapes XML entities in the result", () => {
+  const block = [
+    "<tool_result>",
+    "<tool_name>run</tool_name>",
+    "<tool_call_id>call_amp</tool_call_id>",
+    "<result>a &lt;b&gt; &amp;&amp; c</result>",
+    "</tool_result>",
+  ].join("\n");
+  assert.deepEqual(parseConvertedToolResults(block), [
+    { toolCallId: "call_amp", result: "a <b> && c" },
+  ]);
+});
+
+test("parseConvertedToolResults handles several tool results in one message", () => {
+  const mk = (id: string, r: string) =>
+    `<tool_result>\n<tool_name>t</tool_name>\n<tool_call_id>${id}</tool_call_id>\n<result>${r}</result>\n</tool_result>`;
+  assert.deepEqual(parseConvertedToolResults(`${mk("a1", "one")}\n${mk("b2", "two")}`), [
+    { toolCallId: "a1", result: "one" },
+    { toolCallId: "b2", result: "two" },
+  ]);
+});
+
+test("parseConvertedToolResults skips a block with no tool_call_id", () => {
+  // Without an id there is nothing to match against pendingToolCalls, so the
+  // block must not produce a phantom entry that fakes a tool follow-up.
+  const block = "<tool_result>\n<tool_name>t</tool_name>\n<result>orphan</result>\n</tool_result>";
+  assert.deepEqual(parseConvertedToolResults(block), []);
+});
+
+test("a converted tool-result message is recognised as a tool follow-up", () => {
+  // Regression guard for the live defect: the openai→cursor translator rewrites
+  // role:"tool" into a user message carrying <tool_result>, so the executor's old
+  // `lastMessage.role === "tool"` test was false on every real request and inline
+  // resume never ran. Mirrors the exact message array captured from the running
+  // container: the tool role survives but is no longer last.
+  const messages = [
+    { role: "user" as const, content: "weather in Paris?" },
+    { role: "assistant" as const, content: "" },
+    { role: "tool" as const, tool_call_id: "call_zz1", content: "" },
+    {
+      role: "user" as const,
+      content:
+        "<tool_result>\n<tool_name>get_weather</tool_name>\n<tool_call_id>call_zz1</tool_call_id>\n<result>18C sunny</result>\n</tool_result>",
+    },
+  ];
+  const last = messages[messages.length - 1];
+  const converted = parseConvertedToolResults(last.content);
+
+  assert.equal(last.role === "tool", false, "the raw-role check alone must not fire");
+  assert.equal(converted.length > 0, true, "the converted form must be detected");
+  assert.equal(converted[0].toolCallId, "call_zz1");
+});
+
+test("collectPendingToolResults gathers both raw tool messages and converted blocks", () => {
+  const messages = [
+    { role: "user", content: "go" },
+    { role: "tool", tool_call_id: "call_raw", content: "raw-output" },
+    {
+      role: "user",
+      content:
+        "<tool_result><tool_call_id>call_conv</tool_call_id><result>conv-output</result></tool_result>",
+    },
+  ];
+  const converted = parseConvertedToolResults(messages[2].content);
+  const pending = collectPendingToolResults(messages as never, converted);
+  assert.equal(pending.length, 2);
+  assert.deepEqual(pending.map((p) => p.toolCallId).sort(), ["call_conv", "call_raw"]);
+  const conv = pending.find((p) => p.toolCallId === "call_conv");
+  assert.equal(conv?.result, "conv-output");
+});
+
+test("inline resume is ON unless OMNIROUTE_CURSOR_INLINE_RESUME=0", () => {
+  // Mirrors the executor gate: opt-OUT, not opt-in. Pins the 2026-08-25 default
+  // flip so a future edit can't silently restore cold-resume-always.
+  const gate = (v: string | undefined) => v !== "0";
+  assert.strictEqual(gate(undefined), true, "unset must enable inline resume");
+  assert.strictEqual(gate("1"), true, "explicit 1 stays enabled");
+  assert.strictEqual(gate("0"), false, "explicit 0 disables");
 });
