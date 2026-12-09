@@ -1,0 +1,56 @@
+{
+  "_meta": {
+    "version": "omniroute-combos-v1"
+  },
+  "mode": "merge",
+  "combos": [
+    {
+      "name": "best-reasoning-paid",
+      "description": "Reasoning lane: Claude subscription first, then the company gateway, GitHub Copilot, Codex, Cursor. Long budgets because high-effort Opus can think for several minutes before its first token.",
+      "strategy": "priority",
+      "models": [
+        { "kind": "model", "model": "claude/claude-opus-5-5", "providerId": "claude", "weight": 0 },
+        {
+          "kind": "model",
+          "model": "elsgw/claude-opus-5",
+          "providerId": "openai-compatible-chat-elsgw",
+          "weight": 0
+        },
+        { "kind": "model", "model": "github/claude-opus-5.5", "providerId": "github", "weight": 0 },
+        { "kind": "model", "model": "codex/gpt-6.1-sol", "providerId": "codex", "weight": 0 },
+        { "kind": "model", "model": "cu/claude-opus-5-5-high", "providerId": "cursor", "weight": 0 },
+        { "kind": "model", "model": "github/gpt-6.1-sol", "providerId": "github", "weight": 0 }
+      ],
+      "config": {
+        "targetTimeoutMs": 660000,
+        "comboTimeoutMs": 690000,
+        "maxGlobalAttempts": 5,
+        "responseValidation": { "minContentLength": 1 }
+      }
+    },
+    {
+      "name": "best-coding-paid",
+      "description": "Coding lane: Claude subscription first, then the company gateway, GitHub Copilot, Codex, Cursor.",
+      "strategy": "priority",
+      "models": [
+        { "kind": "model", "model": "claude/claude-sonnet-5-5", "providerId": "claude", "weight": 0 },
+        {
+          "kind": "model",
+          "model": "elsgw/claude-sonnet-5",
+          "providerId": "openai-compatible-chat-elsgw",
+          "weight": 0
+        },
+        { "kind": "model", "model": "github/claude-sonnet-5.5", "providerId": "github", "weight": 0 },
+        { "kind": "model", "model": "codex/gpt-6.1-sol", "providerId": "codex", "weight": 0 },
+        { "kind": "model", "model": "cu/claude-sonnet-5-5", "providerId": "cursor", "weight": 0 },
+        { "kind": "model", "model": "github/gpt-6.1-sol", "providerId": "github", "weight": 0 }
+      ],
+      "config": {
+        "targetTimeoutMs": 330000,
+        "comboTimeoutMs": 690000,
+        "maxGlobalAttempts": 5,
+        "responseValidation": { "minContentLength": 1 }
+      }
+    }
+  ]
+}

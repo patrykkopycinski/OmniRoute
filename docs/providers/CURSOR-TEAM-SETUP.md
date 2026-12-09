@@ -4,6 +4,12 @@ This branch is OmniRoute v3.8.55 plus the fixes below. With them, the Cursor pro
 works for coding agents (tool calls, long sessions, several agents at once). Building it
 takes about 15 minutes. Most of that is the image build.
 
+The guide also sets up two shared combos, `best-reasoning-paid` and `best-coding-paid`,
+over Claude Code, GitHub Copilot, OpenAI Codex and Cursor, with a $1000 monthly cap on
+metered spend. The only manual work is signing in to each provider.
+
+Tested on Apple silicon Macs with Docker Desktop.
+
 ## What the branch changes
 
 | Problem on stock v3.8.55                                                                                                                                                                                                      | Fix                                                                                                                                                                             |
@@ -78,7 +84,8 @@ cat > ~/.omniroute/omniroute.env <<EOF
 JWT_SECRET=$(openssl rand -base64 48)
 API_KEY_SECRET=$(openssl rand -hex 32)
 STORAGE_ENCRYPTION_KEY=$(openssl rand -hex 32)
-INITIAL_PASSWORD=$(openssl rand -base64 18)
+INITIAL_PASSWORD=$(openssl rand -hex 16)
+REQUIRE_API_KEY=true
 EOF
 chmod 600 ~/.omniroute/omniroute.env
 grep INITIAL_PASSWORD ~/.omniroute/omniroute.env   # your first dashboard login
@@ -92,6 +99,7 @@ docker run -d --name omniroute --network omniroute \
   -v omniroute-data:/app/data \
   -v ~/.omniroute/cursor-agent-linux:/opt/cursor-agent:ro \
   -p 127.0.0.1:20128:20128 \
+  -p 127.0.0.1:1455:1455 \
   omniroute:cursor
 
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:20128/api/health   # 200
@@ -104,8 +112,10 @@ Notes:
   change them, stored tokens and keys can no longer be read.
 - `OMNIROUTE_MEMORY_MB=4096`: the image default of 1024 is too small for
   coding-agent traffic.
-- The port is bound to `127.0.0.1` only. Expose it more widely only behind auth
-  (`REQUIRE_API_KEY=true`).
+- `REQUIRE_API_KEY=true`: requests without an API key are refused. The spending cap
+  is set per key, so a keyless request would skip it.
+- Both ports are bound to `127.0.0.1` only. `1455` receives the Codex sign-in
+  callback (step 5).
 
 ## 4. Connect your Cursor account
 
@@ -120,23 +130,111 @@ Notes:
 If browser login is not possible, `docs/providers/CURSOR-DOCKER.md` → _Manual Token
 Import_ explains how to copy the tokens from the Cursor IDE.
 
-## 5. Smoke test
+## 5. Connect Claude Code, GitHub Copilot and Codex
 
-Create a key under **API Keys** (needed only if you set `REQUIRE_API_KEY=true`), then:
+All three are under **Providers**. Each uses your own account.
+
+- **Claude Code**: click **Login**. The browser ends on a `platform.claude.com` page
+  that shows a code. Copy it and paste it into the dashboard dialog.
+- **GitHub Copilot**: click **Login**. The dialog shows a short code. Open the
+  GitHub link, enter the code and approve. The dashboard picks it up by itself.
+- **OpenAI Codex**: click **Login** and approve in the browser. It returns to
+  `http://localhost:1455/auth/callback`, which reaches the container through the
+  `1455` port from step 3. If that page does not load, open the provider's
+  **Import** dialog instead and upload or paste `~/.codex/auth.json` from a
+  machine where the Codex CLI is signed in.
+
+A provider you skip is fine: the combos just use the others.
+
+## 6. Shared combos, pricing and the spending cap
+
+Run these from the host (the container has no `curl`). First sign in with the
+dashboard password, keeping the session cookie:
 
 ```bash
-KEY=<your key>
+cd omniroute-cursor
+OR=http://127.0.0.1:20128
+PW=$(sed -n 's/^INITIAL_PASSWORD=//p' ~/.omniroute/omniroute.env)
+curl -s -c /tmp/or.jar -H 'Content-Type: application/json' \
+  -d "{\"password\":\"$PW\"}" $OR/api/auth/login          # {"success":true}
+```
+
+If you changed the password in the dashboard, put the new one in `PW`.
+
+**Import the combos.** This adds `best-reasoning-paid` and `best-coding-paid` and
+leaves your other combos alone. You can also use **Combos → Import** in the
+dashboard with the same file.
+
+```bash
+curl -s -b /tmp/or.jar -H 'Content-Type: application/json' \
+  -d @docs/providers/cursor-team-combos.json $OR/api/combos/import
+```
+
+The reply lists `created` and `warnings`. A warning names a provider in the combo
+that you have not connected. The combo still works and skips that step. The
+`openai-compatible-chat-elsgw` steps belong to an internal gateway that is set up
+separately; without it they are skipped.
+
+**Apply the prices.** The cap counts metered calls at these prices. They cover
+every metered model in the two combos:
+
+```bash
+curl -s -X PATCH -b /tmp/or.jar -H 'Content-Type: application/json' \
+  -d @docs/providers/cursor-team-pricing.json $OR/api/pricing
+```
+
+**Create the API key your agents use, and cap it at $1000 a month:**
+
+```bash
+KEY_JSON=$(curl -s -b /tmp/or.jar -H 'Content-Type: application/json' \
+  -d '{"name":"agents"}' $OR/api/keys)
+KEY_ID=$(echo "$KEY_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+echo "$KEY_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["key"])'  # save this key
+
+curl -s -b /tmp/or.jar -H 'Content-Type: application/json' \
+  -d "{\"apiKeyId\":\"$KEY_ID\",\"monthlyLimitUsd\":1000,\"resetInterval\":\"monthly\"}" \
+  $OR/api/usage/budget                                   # {"success":true,...}
+rm /tmp/or.jar
+```
+
+In the dashboard the same settings are under **API Keys → Create API Key** and
+**Costs → Budget** (select the key, set **Monthly $** to 1000 and the reset
+interval to **Monthly**, then **Save Limits**). The note there that hard caps are
+"coming soon" is outdated: the budget does refuse requests.
+
+How the cap behaves:
+
+- It counts metered providers only: Cursor, GitHub Copilot, Codex and the gateway.
+  Claude Code is a flat-rate subscription, so its calls cost $0 against it.
+- When the month's metered spend passes $1000, metered steps are refused and the
+  combos fall through to the Claude steps. Months are calendar months in UTC.
+- If a metered model without a price is used, the spend can no longer be trusted,
+  so metered steps stay refused for the rest of the month. Saving the budget again
+  reopens it. `GET /api/pricing/unpriced-usage` lists what was unpriced; add a price
+  for it with `PATCH /api/pricing`. Setting the `USAGE_LIMIT_IGNORE_UNPRICED` feature
+  flag counts unpriced calls as $0 instead, which weakens the cap.
+- The cap belongs to the key. Each extra key needs its own budget.
+
+## 7. Smoke test
+
+```bash
+KEY=<the key from step 6>
 curl -s http://127.0.0.1:20128/v1/models -H "Authorization: Bearer $KEY" \
   | grep -o '"id":"cu/[^"]*"' | head
 
 curl -s http://127.0.0.1:20128/v1/chat/completions \
   -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
-  -d '{"model":"cu/auto","messages":[{"role":"user","content":"Reply with the word pong."}]}'
+  -d '{"model":"cu/claude-sonnet-5-5","messages":[{"role":"user","content":"Reply with the word pong."}]}'
+
+curl -s http://127.0.0.1:20128/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"best-coding-paid","messages":[{"role":"user","content":"Reply with the word pong."}]}'
 ```
 
 To test tool calls end to end, point your agent (Claude Code, OpenCode, Codex, ...)
-at `http://127.0.0.1:20128/v1` and ask it to read a file. The agent should make the
-tool call, get the result back, and answer from it.
+at `http://127.0.0.1:20128/v1` with the key, use model `best-coding-paid` or
+`best-reasoning-paid`, and ask it to read a file. The agent should make the tool
+call, get the result back, and answer from it.
 
 ## Settings
 
@@ -155,9 +253,11 @@ folder until the new one works. The data volume keeps your login.
 
 ## Troubleshooting
 
-| Symptom                                                               | Cause                                                                     |
-| --------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| Model list looks generic or stale                                     | The CLI is missing or not runnable. Run the `--version` check from step 2 |
-| `cursor-agent is not authenticated`                                   | The provider connection has no valid token. Repeat **Login with Cursor**  |
-| Build stops at `Creating an optimized production build` with no error | The build ran out of memory. Give Docker more memory                      |
-| 429 or "usage exceeded" from `cu/<model>`                             | Your Cursor plan's premium usage is used up. Try `cu/auto`                |
+| Symptom                                                               | Cause                                                                         |
+| --------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Model list looks generic or stale                                     | The CLI is missing or not runnable. Run the `--version` check from step 2     |
+| `cursor-agent is not authenticated`                                   | The provider connection has no valid token. Repeat **Login with Cursor**      |
+| Build stops at `Creating an optimized production build` with no error | The build ran out of memory. Give Docker more memory                          |
+| 429 or "usage exceeded" from `cu/<model>`                             | Your Cursor plan's premium usage is used up. Use a combo, or another provider |
+| 429 `budget exceeded` or `budget cannot be enforced`                  | The $1000 cap is reached, or an unpriced model was used (step 6)              |
+| 401 from `/v1/...`                                                    | `REQUIRE_API_KEY=true` and the request has no valid key                       |

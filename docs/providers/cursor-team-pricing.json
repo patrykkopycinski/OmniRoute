@@ -1,0 +1,19 @@
+{
+  "cu": {
+    "claude-opus-5-5-high": { "input": 4, "output": 20, "cached": 0.2 },
+    "claude-sonnet-5-5": { "input": 2, "output": 10, "cached": 0.2 }
+  },
+  "gh": {
+    "claude-opus-5.5": { "input": 4, "output": 20, "cached": 0.2 },
+    "claude-sonnet-5.5": { "input": 2, "output": 10, "cached": 0.2 },
+    "gpt-6.1-sol": { "input": 2, "output": 10, "cached": 0.1 }
+  },
+  "openai-compatible-chat-elsgw": {
+    "claude-opus-5": { "input": 5, "output": 25, "cached": 0.5 },
+    "claude-sonnet-5": { "input": 3, "output": 15, "cached": 0.3 }
+  },
+  "openai-compatible-responses-elsgwr": {
+    "gpt-5.6-sol": { "input": 5, "output": 30, "cached": 0.5 },
+    "gpt-5.6-luna": { "input": 1, "output": 6, "cached": 0.1 }
+  }
+}
